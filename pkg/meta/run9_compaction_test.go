@@ -5,6 +5,7 @@ package meta
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -84,4 +85,43 @@ func TestRun9CompactionTailMasksOnlyOverwrittenBytes(t *testing.T) {
 	// Native compaction represents an entirely sparse prefix with one byte.
 	require.Equal(t, []Slice{{Size: 4, Len: 1}}, run9CompactionSlices(
 		[]*slice{{pos: 4, len: 8}}, []*slice{{pos: 4, len: 8}}, 0, 1))
+}
+
+func TestRun9BadgerCompactsOnReadOnlyAfterManySlices(t *testing.T) {
+	client, err := newKVMeta("badger", t.TempDir(), testConfig())
+	require.NoError(t, err)
+	m := client.(*kvMeta)
+	defer m.Shutdown()
+	require.NoError(t, m.Init(testFormat(), false))
+	compactions := make(chan int, 1)
+	m.OnMsg(CompactChunk, func(args ...interface{}) error {
+		compactions <- len(args[0].([]Slice))
+		return nil
+	})
+	var inode Ino
+	require.Zero(t, m.Create(Background(), RootInode, "log", 0644, 0, 0, &inode, &Attr{}))
+	appendSlice := func(i int) {
+		require.Zero(t, m.Write(Background(), inode, 0, uint32(i), Slice{Id: uint64(100 + i), Size: 1, Len: 1}, time.Now()))
+	}
+	read := func() {
+		var slices []Slice
+		require.Zero(t, m.Read(Background(), inode, 0, &slices))
+	}
+	for i := range run9ReadCompactSlices - 1 {
+		appendSlice(i)
+	}
+	read()
+	select {
+	case n := <-compactions:
+		t.Fatalf("compacted %d slices below the threshold", n)
+	case <-time.After(200 * time.Millisecond):
+	}
+	appendSlice(run9ReadCompactSlices - 1)
+	read()
+	select {
+	case n := <-compactions:
+		require.Equal(t, run9ReadCompactSlices, n)
+	case <-time.After(5 * time.Second):
+		t.Fatal("read did not compact at the threshold")
+	}
 }

@@ -50,6 +50,11 @@ const (
 	nlocks         = 1024
 	maxSymCacheNum = int32(10000)
 	unknownUsage   = -1
+	// run9: a Badger chunk (Snap metadata) is compacted on read only once it
+	// holds this many slices. Upstream's 5 rewrites an appended or patched file
+	// after every few writes, which multiplies uploads. Below the threshold a
+	// read fetches at most this many objects, and writes still compact every 100.
+	run9ReadCompactSlices = 50
 )
 
 var (
@@ -2016,7 +2021,11 @@ func (m *baseMeta) Read(ctx Context, inode Ino, indx uint32, slices *[]Slice) (s
 
 	*slices = buildSlice(ss)
 	m.of.CacheChunk(inode, indx, *slices)
-	if !m.conf.ReadOnly && (len(ss) >= 5 || len(*slices) >= 5) {
+	readCompactSlices := 5
+	if kv, ok := m.en.(*kvMeta); ok && kv.Name() == "badger" {
+		readCompactSlices = run9ReadCompactSlices
+	}
+	if !m.conf.ReadOnly && (len(ss) >= readCompactSlices || len(*slices) >= readCompactSlices) {
 		go m.compactChunk(inode, indx, false, false)
 	}
 	return 0

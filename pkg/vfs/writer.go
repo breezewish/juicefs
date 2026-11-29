@@ -30,6 +30,8 @@ import (
 
 const (
 	flushDuration = time.Second * 5
+	// run9: see sealDelays.
+	deferredSealDuration = time.Second * 30
 )
 
 type FileWriter interface {
@@ -188,7 +190,8 @@ func (c *chunkWriter) commitThread() {
 	for len(c.slices) > 0 {
 		s := c.slices[0]
 		for !s.done {
-			if s.notify.WaitWithTimeout(time.Millisecond*100) && !s.freezed && time.Since(s.started) > flushDuration*2 {
+			age, _ := f.w.sealDelays()
+			if s.notify.WaitWithTimeout(time.Millisecond*100) && !s.freezed && time.Since(s.started) > age*2 {
 				s.freezed = true
 				go s.flushData()
 			}
@@ -451,8 +454,23 @@ func NewDataWriter(conf *Config, m meta.Meta, store chunk.ChunkStore, reader Dat
 	return w
 }
 
+// sealDelays returns how long an open slice may wait for more data: at most age
+// since it started, and at most idle without a write once that long has passed.
+//
+// run9: a mount that defers fsync (every Snap mount) already accepts losing
+// recent writes when it dies, so it lets a slice collect up to 30 s of data and
+// a slow log becomes one object instead of one per line. Unsealed bytes cannot be
+// uploaded or freed, so past half the buffer it seals as early as other mounts.
+func (w *dataWriter) sealDelays() (age, idle time.Duration) {
+	if w.conf.DeferFsyncFlush && w.usedBufferSize() <= w.bufferSize/2 {
+		return deferredSealDuration, deferredSealDuration
+	}
+	return flushDuration, time.Second
+}
+
 func (w *dataWriter) flushAll() {
 	for {
+		age, idle := w.sealDelays()
 		w.Lock()
 		now := time.Now()
 		for _, f := range w.files {
@@ -465,7 +483,7 @@ func (w *dataWriter) flushAll() {
 			for i, c := range f.chunks {
 				hs := len(c.slices) / 2
 				for j, s := range c.slices {
-					if !s.freezed && (now.Sub(s.started) > flushDuration || now.Sub(s.lastMod) > time.Second && now.Sub(s.started) > time.Second ||
+					if !s.freezed && (now.Sub(s.started) > age || now.Sub(s.lastMod) > idle && now.Sub(s.started) > idle ||
 						tooMany && i%2 == lastBit && j <= hs) {
 						s.freezed = true
 						go s.flushData()
