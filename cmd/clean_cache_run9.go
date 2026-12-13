@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -17,12 +18,13 @@ func cmdCleanCachePrune() *cli.Command {
 			&cli.StringFlag{Name: "cache-dir", Required: true},
 			&cli.StringFlag{Name: "cache-size", Value: "100G"},
 			&cli.Uint64Flag{Name: "cache-items", Value: 1000000},
+			&cli.DurationFlag{Name: "max-age", Value: 7 * 24 * time.Hour, Usage: "evict blocks not hit for longer than this, even below the watermarks"},
 		},
 		Action: func(c *cli.Context) error {
 			if c.NArg() != 0 {
 				return fmt.Errorf("clean-cache-prune does not accept positional arguments")
 			}
-			result, err := chunk.PruneCleanCache(c.Context, c.String("cache-dir"), utils.ParseBytes(c, "cache-size", 'B'), c.Uint64("cache-items"))
+			result, err := chunk.PruneCleanCache(c.Context, c.String("cache-dir"), utils.ParseBytes(c, "cache-size", 'B'), c.Uint64("cache-items"), c.Duration("max-age"))
 			if err != nil {
 				return err
 			}

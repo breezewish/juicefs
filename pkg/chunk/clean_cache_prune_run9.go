@@ -31,8 +31,11 @@ type CleanCacheUsage struct {
 
 // PruneCleanCache evicts cold remote-backed blocks across all volume UUIDs in
 // root. Limits are host watermarks, not admission reservations: concurrent fills
-// can temporarily exceed them. The only cross-process lock is between cleaners.
-func PruneCleanCache(ctx context.Context, root string, maxBytes, maxItems uint64) (result CleanCacheUsage, err error) {
+// can temporarily exceed them. Blocks not hit for longer than maxAge are evicted
+// even below the watermarks: a hit refreshes mtime, so mtime is the last hit
+// within cleanCacheRecencyGranularity. The only cross-process lock is between
+// cleaners.
+func PruneCleanCache(ctx context.Context, root string, maxBytes, maxItems uint64, maxAge time.Duration) (result CleanCacheUsage, err error) {
 	// Capture a blocked syscall before VMA's 30s process deadline. The watcher
 	// reads no mutable pruning state; progress below stays on the pruning thread.
 	stopDiagnostic := watchCleanCachePrune(os.Stderr, 20*time.Second)
@@ -94,6 +97,8 @@ func PruneCleanCache(ctx context.Context, root string, maxBytes, maxItems uint64
 	var blocks []entry
 	var directories []string
 	now := time.Now()
+	expiry := now.Add(-maxAge)
+	oldest := now
 	phase = "scan"
 	report("started")
 	progressAt := time.Now().Add(5 * time.Second)
@@ -157,6 +162,9 @@ func PruneCleanCache(ctx context.Context, root string, maxBytes, maxItems uint64
 			}
 		}
 		blocks = append(blocks, entry{path, uint64(fi.Size()), fi.ModTime()})
+		if fi.ModTime().Before(oldest) {
+			oldest = fi.ModTime()
+		}
 		result.Bytes += uint64(fi.Size())
 		result.Blocks++
 		return nil
@@ -195,19 +203,23 @@ func PruneCleanCache(ctx context.Context, root string, maxBytes, maxItems uint64
 	if ffree < files/10 {
 		itemTarget = min(itemTarget, result.Blocks-min(result.Blocks, files/10-ffree))
 	}
-	if result.Bytes <= byteTarget && result.Blocks <= itemTarget {
+	overWatermark := result.Bytes > byteTarget || result.Blocks > itemTarget
+	if !overWatermark && !oldest.Before(expiry) {
 		return result, nil
 	}
-	// Leave headroom so the next pass does not repeatedly evict only one block.
-	byteTarget = byteTarget * 9 / 10
-	itemTarget = itemTarget * 9 / 10
+	if overWatermark {
+		// Leave headroom so the next pass does not repeatedly evict only one block.
+		byteTarget = byteTarget * 9 / 10
+		itemTarget = itemTarget * 9 / 10
+	}
 	phase = "sort"
 	report("started")
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i].accessed.Before(blocks[j].accessed) })
 	phase = "evict"
 	report("started")
 	for _, block := range blocks {
-		if result.Bytes <= byteTarget && result.Blocks <= itemTarget {
+		// Oldest first, so expired blocks form a prefix of the order.
+		if result.Bytes <= byteTarget && result.Blocks <= itemTarget && !block.accessed.Before(expiry) {
 			break
 		}
 		if ctx.Err() != nil {

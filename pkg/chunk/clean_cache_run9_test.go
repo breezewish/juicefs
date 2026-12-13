@@ -76,7 +76,7 @@ func TestCleanCacheSharesOneCopyAcrossIndependentStores(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(confA.CacheDir, cacheDir, key))
 	require.NoFileExists(t, filepath.Join(confB.CacheDir, cacheDir, key))
 	require.NoFileExists(t, filepath.Join(confC.CacheDir, cacheDir, key))
-	usage, err := PruneCleanCache(context.Background(), filepath.Dir(confA.CleanCacheDir), 1<<30, 100)
+	usage, err := PruneCleanCache(context.Background(), filepath.Dir(confA.CleanCacheDir), 1<<30, 100, 7*24*time.Hour)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), usage.Blocks)
 	require.Equal(t, uint64(len(data)+len(checksum(data))), usage.Bytes)
@@ -183,7 +183,7 @@ func TestCleanCachePublishesOnlyAfterUploadAndKeepsDrainPrivate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	require.NoError(t, other.WaitForUploadDrain(ctx))
-	_, err = PruneCleanCache(ctx, filepath.Dir(conf.CleanCacheDir), 0, 0)
+	_, err = PruneCleanCache(ctx, filepath.Dir(conf.CleanCacheDir), 0, 0, 7*24*time.Hour)
 	require.NoError(t, err)
 	require.FileExists(t, filepath.Join(conf.CacheDir, stagingDir, key))
 	release()
@@ -289,7 +289,7 @@ func TestCleanCachePruneEvictsColdBlocksAcrossVolumes(t *testing.T) {
 	r, err := openCacheFile(coldPath, 4, CsExtend)
 	require.NoError(t, err)
 	defer r.Close()
-	usage, err := PruneCleanCache(context.Background(), root, 10, 100)
+	usage, err := PruneCleanCache(context.Background(), root, 10, 100, 7*24*time.Hour)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), usage.RemovedBlocks)
 	require.Equal(t, uint64(1), usage.Blocks)
@@ -324,12 +324,46 @@ func TestCleanCachePruneKeepsRecentlyHitBlocks(t *testing.T) {
 	require.NoError(t, r.Close())
 
 	// Two items allowed: pruning keeps 90%, one block.
-	usage, err := PruneCleanCache(context.Background(), root, 1<<30, 2)
+	usage, err := PruneCleanCache(context.Background(), root, 1<<30, 2, 7*24*time.Hour)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), usage.RemovedBlocks)
 	require.FileExists(t, hitPath)
 	require.NoFileExists(t, olderPath)
 	require.NoFileExists(t, newerPath)
+}
+
+func TestCleanCachePruneEvictsExpiredBlocksBelowWatermarks(t *testing.T) {
+	root := t.TempDir()
+	idle := &cleanDiskCache{dir: filepath.Join(root, "idle-volume"), mode: 0600, metrics: newCacheManagerMetrics(nil)}
+	busy := &cleanDiskCache{dir: filepath.Join(root, "busy-volume"), mode: 0600, metrics: newCacheManagerMetrics(nil)}
+	expiredKey := FormatObjectBlockKey(801, 0, 7, false)
+	hitKey := FormatObjectBlockKey(802, 0, 3, false)
+	freshKey := FormatObjectBlockKey(803, 0, 5, false)
+	require.NoError(t, idle.publish(expiredKey, []byte("expired"), false))
+	require.NoError(t, busy.publish(hitKey, []byte("hit"), false))
+	require.NoError(t, busy.publish(freshKey, []byte("fresh"), false))
+	expiredPath := filepath.Join(idle.dir, cacheDir, expiredKey)
+	hitPath := filepath.Join(busy.dir, cacheDir, hitKey)
+	freshPath := filepath.Join(busy.dir, cacheDir, freshKey)
+	now := time.Now()
+	require.NoError(t, os.Chtimes(expiredPath, now.Add(-8*24*time.Hour), now.Add(-8*24*time.Hour)))
+	require.NoError(t, os.Chtimes(hitPath, now.Add(-9*24*time.Hour), now.Add(-9*24*time.Hour)))
+	require.NoError(t, os.Chtimes(freshPath, now.Add(-6*24*time.Hour), now.Add(-6*24*time.Hour)))
+	// A hit on a block fetched long ago restarts its expiry.
+	r, err := busy.load(hitKey)
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+
+	// Far below both watermarks: only expiry evicts.
+	usage, err := PruneCleanCache(context.Background(), root, 1<<30, 100, 7*24*time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), usage.RemovedBlocks)
+	require.Equal(t, uint64(7+4), usage.RemovedBytes) // Data plus its checksum.
+	require.Equal(t, uint64(2), usage.Blocks)
+	require.NoFileExists(t, expiredPath)
+	require.NoDirExists(t, idle.dir)
+	require.FileExists(t, hitPath)
+	require.FileExists(t, freshPath)
 }
 
 func TestCleanCacheAdmissionFailureDoesNotFailUpload(t *testing.T) {
@@ -359,7 +393,7 @@ func TestCleanCachePruneRejectsSymlinksWithoutTouchingTarget(t *testing.T) {
 	target := filepath.Join(outside, "private-data")
 	require.NoError(t, os.WriteFile(target, []byte("keep"), 0600))
 	require.NoError(t, os.Symlink(outside, filepath.Join(root, "volume")))
-	_, err := PruneCleanCache(context.Background(), root, 0, 0)
+	_, err := PruneCleanCache(context.Background(), root, 0, 0, 7*24*time.Hour)
 	require.ErrorContains(t, err, "unexpected clean cache entry")
 	require.FileExists(t, target)
 }
@@ -368,7 +402,7 @@ func TestCleanCachePruneSerializesCleanersAndRemovesAbandonedFills(t *testing.T)
 	root := t.TempDir()
 	lock := flock.New(filepath.Join(root, ".prune.lock"))
 	require.NoError(t, lock.Lock())
-	usage, err := PruneCleanCache(context.Background(), root, 0, 0)
+	usage, err := PruneCleanCache(context.Background(), root, 0, 0, 7*24*time.Hour)
 	require.NoError(t, err)
 	require.True(t, usage.Busy)
 	require.NoError(t, lock.Close())
@@ -381,7 +415,7 @@ func TestCleanCachePruneSerializesCleanersAndRemovesAbandonedFills(t *testing.T)
 	require.NoError(t, os.WriteFile(active, []byte("partial"), 0600))
 	old := time.Now().Add(-2 * time.Hour)
 	require.NoError(t, os.Chtimes(abandoned, old, old))
-	usage, err = PruneCleanCache(context.Background(), root, 1<<30, 100)
+	usage, err = PruneCleanCache(context.Background(), root, 1<<30, 100, 7*24*time.Hour)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), usage.Blocks)
 	require.NoFileExists(t, abandoned)
@@ -409,7 +443,7 @@ func TestCleanCachePruneCannotReportSuccessAfterDirectoryCleanupCancellation(t *
 		cancel() // The scan succeeded, but empty-directory cleanup is still pending.
 		return 100, 100, 100, 100
 	}
-	usage, err := PruneCleanCache(ctx, root, 100, 100)
+	usage, err := PruneCleanCache(ctx, root, 100, 100, 7*24*time.Hour)
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, usage.OK)
 }
