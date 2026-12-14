@@ -138,3 +138,38 @@ func TestDirectReadDefersToTheProjection(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, replayed, "a replayed disk reads every file through ext4")
 }
+
+// A failed exchange leaves the rest of its reply on the connection, so no
+// later lookup may take that reply for its own.
+func TestDirectReadStopsAfterAFailedExchange(t *testing.T) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	require.NoError(t, err)
+	parser := os.NewFile(uintptr(fds[1]), "parser")
+	t.Cleanup(func() { _ = parser.Close() })
+	go func() {
+		_, _ = parser.Write([]byte("R9X1"))
+		_ = binary.Write(parser, binary.LittleEndian, uint32(4096))
+		var ino uint32
+		_ = binary.Read(parser, binary.LittleEndian, &ino)
+		// Too many extents: the reader stops after this header.
+		_ = binary.Write(parser, binary.LittleEndian, struct {
+			Status uint32
+			Size   uint64
+			Count  uint32
+		}{0, 4096, run9DirectReadMaxExtents + 1})
+		_ = binary.Write(parser, binary.LittleEndian, struct {
+			Status uint32
+			Size   uint64
+			Count  uint32
+		}{0, 4096, 1})
+		_ = binary.Write(parser, binary.LittleEndian, fakeExtent{Logical: 0, Physical: 20, Blocks: 1})
+	}()
+	disk, err := openRun9DiskExtents(diskImage(t), fds[0])
+	require.NoError(t, err)
+	defer disk.Close()
+	_, err = disk.lookup(12, 4096)
+	require.ErrorContains(t, err, "too large")
+	m, err := disk.lookup(13, 4096)
+	require.ErrorContains(t, err, "too large")
+	require.Nil(t, m)
+}

@@ -23,8 +23,11 @@ const (
 	run9DirectReadAhead = 8
 	// Bounds the parser's reply; it reports larger maps as ineligible.
 	run9DirectReadMaxExtents = 1 << 20
-	run9DirectReadMaps       = 64
-	run9DirectReadTimeout    = 30 * time.Second
+	// Bound the cached maps by count and by their extents in total, since
+	// guest metadata can make every map as large as the parser allows.
+	run9DirectReadMaps          = 64
+	run9DirectReadCachedExtents = run9DirectReadMaxExtents
+	run9DirectReadTimeout       = 30 * time.Second
 )
 
 var run9DirectReadChunks = sync.Pool{New: func() any { b := make([]byte, run9DirectReadChunk); return &b }}
@@ -39,9 +42,11 @@ type run9DiskExtents struct {
 	imageSize int64
 	blockSize int64
 
-	mu   sync.Mutex // Serializes requests on conn and guards maps.
-	conn net.Conn
-	maps map[uint64]*run9ExtentMap
+	mu     sync.Mutex // Serializes requests on conn and guards the fields below.
+	conn   net.Conn
+	broken error // Set once an exchange fails; conn is then out of step.
+	maps   map[uint64]*run9ExtentMap
+	cached int // Extents held in maps.
 }
 
 // run9ExtentMap lists the written extents of a file in logical order. Gaps,
@@ -114,27 +119,38 @@ func (d *run9DiskExtents) lookup(ino uint64, size int64) (*run9ExtentMap, error)
 	if ino == 0 || ino > math.MaxUint32 {
 		return nil, fmt.Errorf("invalid ext4 inode %d", ino)
 	}
-	_ = d.conn.SetDeadline(time.Now().Add(run9DirectReadTimeout))
-	if err := binary.Write(d.conn, binary.LittleEndian, uint32(ino)); err != nil {
-		return nil, err
+	if d.broken != nil {
+		return nil, d.broken
 	}
 	var head struct {
 		Status uint32
 		Size   uint64
 		Count  uint32
 	}
-	if err := binary.Read(d.conn, binary.LittleEndian, &head); err != nil {
-		return nil, err
-	}
-	if head.Count > run9DirectReadMaxExtents {
-		return nil, fmt.Errorf("extent map of inode %d too large", ino)
-	}
-	records := make([]struct {
+	var records []struct {
 		Logical, Physical uint64
 		Blocks, Flags     uint32
-	}, head.Count)
-	if err := binary.Read(d.conn, binary.LittleEndian, records); err != nil {
-		return nil, err
+	}
+	_ = d.conn.SetDeadline(time.Now().Add(run9DirectReadTimeout))
+	err := binary.Write(d.conn, binary.LittleEndian, uint32(ino))
+	if err == nil {
+		err = binary.Read(d.conn, binary.LittleEndian, &head)
+	}
+	if err == nil && head.Count > run9DirectReadMaxExtents {
+		err = fmt.Errorf("extent map of inode %d too large", ino)
+	}
+	if err == nil {
+		records = make([]struct {
+			Logical, Physical uint64
+			Blocks, Flags     uint32
+		}, head.Count)
+		err = binary.Read(d.conn, binary.LittleEndian, records)
+	}
+	if err != nil {
+		// The unread rest of this reply, say after a timeout, would answer
+		// the next request with another inode's map.
+		d.broken = fmt.Errorf("extent parser exchange: %w", err)
+		return nil, d.broken
 	}
 	switch {
 	case head.Status == 1:
@@ -164,10 +180,12 @@ func (d *run9DiskExtents) lookup(ino uint64, size int64) (*run9ExtentMap, error)
 			return nil, fmt.Errorf("ext4 inode %d has overlapping extents", ino)
 		}
 	}
-	if len(d.maps) == run9DirectReadMaps {
+	if len(d.maps) == run9DirectReadMaps || d.cached+len(m.extents) > run9DirectReadCachedExtents {
 		clear(d.maps)
+		d.cached = 0
 	}
 	d.maps[ino] = m
+	d.cached += len(m.extents)
 	return m, nil
 }
 
