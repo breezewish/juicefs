@@ -23,7 +23,7 @@ func cmdRun9CheckEmptyDirectory() *cli.Command {
 		Action: func(c *cli.Context) error {
 			setup0(c, 2, 0)
 			if dir := c.String("local-root"); dir != "" {
-				local, close, err := openRun9LocalReader(dir)
+				local, close, err := openRun9LocalReader(dir, "", 0)
 				if err != nil {
 					return err
 				}

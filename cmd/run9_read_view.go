@@ -453,6 +453,8 @@ func cmdRun9ServeReadView() *cli.Command {
 			&cli.StringFlag{Name: "cache-dir", Required: true},
 			&cli.StringFlag{Name: "clean-cache-dir"},
 			&cli.StringFlag{Name: "local-root"},
+			&cli.StringFlag{Name: "local-root-image", Usage: "disk image of --local-root, read directly with --local-root-extents"},
+			&cli.IntFlag{Name: "local-root-extents", Usage: "inherited descriptor of the extent parser for --local-root-image"},
 			&cli.Uint64Flag{Name: "generation", Required: true},
 			&cli.StringFlag{Name: "data-volumes", Value: "[]"},
 		},
@@ -472,7 +474,7 @@ func serveRun9ReadView(c *cli.Context) error {
 	if listenPath == "" {
 		return fmt.Errorf("listen path is required")
 	}
-	jfs, closeRoot, err := openRun9Reader(c.String("local-root"), metaURL, c.String("cache-dir"), c.String("clean-cache-dir"))
+	jfs, closeRoot, err := openRun9Reader(c.String("local-root"), c.String("local-root-image"), c.Int("local-root-extents"), metaURL, c.String("cache-dir"), c.String("clean-cache-dir"))
 	if err != nil {
 		return err
 	}
@@ -487,6 +489,8 @@ func serveRun9ReadView(c *cli.Context) error {
 		Generation    uint64 `json:"generation"`
 		CleanCacheDir string `json:"clean_cache_dir"`
 		LocalRoot     string `json:"local_root,omitempty"`
+		LocalImage    string `json:"local_image,omitempty"`
+		LocalExtents  int    `json:"local_extents,omitempty"`
 	}
 	// Use one JSON array, not a CSV-aware slice flag: metadata URLs and
 	// legitimate mount paths may themselves contain commas.
@@ -497,7 +501,7 @@ func serveRun9ReadView(c *cli.Context) error {
 		if config.MetaURL == "" || config.MountPath == "" || config.Generation == 0 {
 			return fmt.Errorf("data metadata URL, generation and mount path must be supplied together")
 		}
-		data, closeData, err := openRun9Reader(config.LocalRoot, config.MetaURL, filepath.Join(c.String("cache-dir"), fmt.Sprintf("data-%d", i)), config.CleanCacheDir)
+		data, closeData, err := openRun9Reader(config.LocalRoot, config.LocalImage, config.LocalExtents, config.MetaURL, filepath.Join(c.String("cache-dir"), fmt.Sprintf("data-%d", i)), config.CleanCacheDir)
 		if err != nil {
 			return fmt.Errorf("open data read view: %w", err)
 		}
@@ -561,9 +565,9 @@ func serveRun9ReadView(c *cli.Context) error {
 }
 
 // A native Volume reader supplies an already isolated, immutable POSIX root.
-func openRun9Reader(local, metaURL, cache, clean string) (run9ReadFilesystem, func(), error) {
+func openRun9Reader(local, image string, extents int, metaURL, cache, clean string) (run9ReadFilesystem, func(), error) {
 	if local != "" {
-		return openRun9LocalReader(local)
+		return openRun9LocalReader(local, image, extents)
 	}
 	return openRun9ReadFilesystem(metaURL, cache, clean)
 }

@@ -15,14 +15,33 @@ import (
 	"github.com/juicedata/juicefs/pkg/meta"
 )
 
-type run9LocalReader struct{ root *os.Root }
+// run9LocalReader reads an immutable ext4 projection. With disk, it reads
+// regular files from the disk image instead; see run9DiskExtents.
+type run9LocalReader struct {
+	root *os.Root
+	disk *run9DiskExtents
+}
 
-func openRun9LocalReader(path string) (run9ReadFilesystem, func(), error) {
+// openRun9LocalReader opens the projection at path. A nonzero extents is the
+// descriptor of the disk's extent parser, and image the disk it parses.
+func openRun9LocalReader(path, image string, extents int) (run9ReadFilesystem, func(), error) {
 	root, err := os.OpenRoot(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	return &run9LocalReader{root}, func() { _ = root.Close() }, nil
+	reader := &run9LocalReader{root: root}
+	if extents != 0 {
+		if reader.disk, err = openRun9DiskExtents(image, extents); err != nil {
+			_ = root.Close()
+			return nil, nil, err
+		}
+	}
+	return reader, func() {
+		_ = root.Close()
+		if reader.disk != nil {
+			_ = reader.disk.Close()
+		}
+	}, nil
 }
 
 func localReaderPath(path string) (string, syscall.Errno) {
@@ -98,7 +117,30 @@ func (v *run9LocalReader) OpenRead(_ meta.Context, path string) (io.ReadSeekClos
 	if err != nil {
 		return nil, localReadErr(err)
 	}
-	return f, 0
+	if v.disk == nil {
+		return f, 0
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, localReadErr(err)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return f, 0
+	}
+	// The projection resolved the path inside the sandbox; the image holds
+	// the same inode, since a clean disk is projected without replay.
+	m, err := v.disk.lookup(info.Sys().(*syscall.Stat_t).Ino, info.Size())
+	if err != nil {
+		_ = f.Close()
+		logger.Errorf("map extents of %s: %s", path, err)
+		return nil, syscall.EIO
+	}
+	if m == nil {
+		return f, 0
+	}
+	_ = f.Close()
+	return &run9DirectFile{disk: v.disk, m: m}, 0
 }
 
 // Directory order in ext4 is not lexical. Keep only one response page while
