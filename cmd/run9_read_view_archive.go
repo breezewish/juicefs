@@ -461,6 +461,15 @@ func (walker *run9ReadViewArchiveWalker) walkDirectory(fsDirectory string, prefi
 		if errno != 0 {
 			return errno
 		}
+		// Start reading the page's subdirectories while the walk archives
+		// what comes before each of them.
+		if readAhead, ok := walker.handler.fs.(run9DirectoryReadAhead); ok {
+			for _, entry := range entries {
+				if entry.IsDir() {
+					readAhead.ReadAheadDirectory(path.Join(fsDirectory, entry.Name()), entry)
+				}
+			}
+		}
 		for _, entry := range entries {
 			if err := walker.visit(path.Join(fsDirectory, entry.Name()), prefix+entry.Name(), entry); err != nil {
 				return err

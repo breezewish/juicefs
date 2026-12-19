@@ -28,6 +28,12 @@ const (
 	run9DirectReadMaps          = 64
 	run9DirectReadCachedExtents = run9DirectReadMaxExtents
 	run9DirectReadTimeout       = 30 * time.Second
+	// Directory read-ahead keeps at most run9DirectoryReadAheadQueue
+	// directories waiting and run9DirectoryReadAheadReads reads of at most
+	// run9DirectoryReadAheadPiece bytes in flight per disk.
+	run9DirectoryReadAheadQueue = 256
+	run9DirectoryReadAheadReads = 16
+	run9DirectoryReadAheadPiece = 256 << 10
 )
 
 var run9DirectReadChunks = sync.Pool{New: func() any { b := make([]byte, run9DirectReadChunk); return &b }}
@@ -37,6 +43,12 @@ var run9DirectReadChunks = sync.Pool{New: func() any { b := make([]byte, run9Dir
 // ext4 projection. The sandboxed parser on conn maps an inode to extents;
 // this trusted side only bounds-checks each map against the image, so
 // guest-controlled metadata can never name a byte outside it.
+//
+// It also reads directories ahead for the projection. The projection reads a
+// directory's blocks one at a time, each a storage round trip on a cold disk,
+// and a tree walk cannot list a directory before the one it is in. Reading
+// the blocks of directories a walk is about to enter, in parallel, puts them
+// in the image's page cache, which the projection reads through.
 type run9DiskExtents struct {
 	image     *os.File
 	imageSize int64
@@ -47,6 +59,14 @@ type run9DiskExtents struct {
 	broken error // Set once an exchange fails; conn is then out of step.
 	maps   map[uint64]*run9ExtentMap
 	cached int // Extents held in maps.
+
+	directories chan run9Directory // Queued for readDirectoriesAhead.
+	closed      chan struct{}
+}
+
+type run9Directory struct {
+	ino  uint64
+	size int64
 }
 
 // run9ExtentMap lists the written extents of a file in logical order. Gaps,
@@ -101,11 +121,55 @@ func openRun9DiskExtents(image string, fd int) (*run9DiskExtents, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return &run9DiskExtents{image: f, imageSize: st.Size(), blockSize: int64(blockSize), conn: conn, maps: make(map[uint64]*run9ExtentMap)}, nil
+	d := &run9DiskExtents{image: f, imageSize: st.Size(), blockSize: int64(blockSize), conn: conn, maps: make(map[uint64]*run9ExtentMap),
+		directories: make(chan run9Directory, run9DirectoryReadAheadQueue), closed: make(chan struct{})}
+	go d.readDirectoriesAhead()
+	return d, nil
 }
 
 func (d *run9DiskExtents) Close() error {
+	close(d.closed)
 	return errors.Join(d.conn.Close(), d.image.Close())
+}
+
+// readAheadDirectory queues directory ino, whose projected size is size, to
+// be read ahead. It never waits: when the queue is full, the walk is far
+// ahead of storage anyway and the projection reads the directory itself.
+func (d *run9DiskExtents) readAheadDirectory(ino uint64, size int64) {
+	select {
+	case d.directories <- run9Directory{ino, size}:
+	default:
+	}
+}
+
+// readDirectoriesAhead maps each queued directory and reads its blocks,
+// discarding the data. It drops errors: a directory it cannot read ahead is
+// read by the projection, which reports any error to the walk.
+func (d *run9DiskExtents) readDirectoriesAhead() {
+	reads := make(chan struct{}, run9DirectoryReadAheadReads)
+	for {
+		var directory run9Directory
+		select {
+		case directory = <-d.directories:
+		case <-d.closed:
+			return
+		}
+		d.mu.Lock()
+		m, err := d.exchange(directory.ino, directory.size)
+		d.mu.Unlock()
+		if err != nil || m == nil {
+			continue
+		}
+		for _, e := range m.extents {
+			for off := int64(0); off < e.length; off += run9DirectoryReadAheadPiece {
+				reads <- struct{}{}
+				go func(at, n int64) {
+					defer func() { <-reads }()
+					_, _ = d.image.ReadAt(make([]byte, n), at)
+				}(e.physical+off, min(run9DirectoryReadAheadPiece, e.length-off))
+			}
+		}
+	}
 }
 
 // lookup maps inode ino, whose projected size is size. It returns nil for a
@@ -116,6 +180,22 @@ func (d *run9DiskExtents) lookup(ino uint64, size int64) (*run9ExtentMap, error)
 	if m, ok := d.maps[ino]; ok {
 		return m, nil
 	}
+	m, err := d.exchange(ino, size)
+	if m == nil {
+		return nil, err
+	}
+	if len(d.maps) == run9DirectReadMaps || d.cached+len(m.extents) > run9DirectReadCachedExtents {
+		clear(d.maps)
+		d.cached = 0
+	}
+	d.maps[ino] = m
+	d.cached += len(m.extents)
+	return m, nil
+}
+
+// exchange asks the parser for the map of regular file or directory ino and
+// checks it against the image. The caller holds mu.
+func (d *run9DiskExtents) exchange(ino uint64, size int64) (*run9ExtentMap, error) {
 	if ino == 0 || ino > math.MaxUint32 {
 		return nil, fmt.Errorf("invalid ext4 inode %d", ino)
 	}
@@ -180,12 +260,6 @@ func (d *run9DiskExtents) lookup(ino uint64, size int64) (*run9ExtentMap, error)
 			return nil, fmt.Errorf("ext4 inode %d has overlapping extents", ino)
 		}
 	}
-	if len(d.maps) == run9DirectReadMaps || d.cached+len(m.extents) > run9DirectReadCachedExtents {
-		clear(d.maps)
-		d.cached = 0
-	}
-	d.maps[ino] = m
-	d.cached += len(m.extents)
 	return m, nil
 }
 

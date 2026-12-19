@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -172,4 +174,53 @@ func TestDirectReadStopsAfterAFailedExchange(t *testing.T) {
 	m, err := disk.lookup(13, 4096)
 	require.ErrorContains(t, err, "too large")
 	require.Nil(t, m)
+}
+
+// An archive reads each subdirectory ahead of the walk: it asks the extent
+// parser to map the directory, so that its blocks can be read in parallel
+// before the projection lists it.
+func TestArchiveReadsSubdirectoriesAhead(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "out", "a", "b"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "out", "a", "b", "file"), []byte("data"), 0644))
+	inode := func(name string) uint32 {
+		var stat syscall.Stat_t
+		require.NoError(t, syscall.Lstat(filepath.Join(dir, name), &stat))
+		return uint32(stat.Ino)
+	}
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	require.NoError(t, err)
+	parser := os.NewFile(uintptr(fds[1]), "parser")
+	t.Cleanup(func() { _ = parser.Close() })
+	requested := make(chan uint32, 16)
+	go func() {
+		_, _ = parser.Write([]byte("R9X1"))
+		_ = binary.Write(parser, binary.LittleEndian, uint32(4096))
+		var ino uint32
+		for binary.Read(parser, binary.LittleEndian, &ino) == nil {
+			requested <- ino
+			// Status 1: nothing to read ahead, and files read through the projection.
+			_ = binary.Write(parser, binary.LittleEndian, struct {
+				Status uint32
+				Size   uint64
+				Count  uint32
+			}{1, 0, 0})
+		}
+	}()
+	view, closeView, err := openRun9LocalReader(dir, diskImage(t), fds[0])
+	require.NoError(t, err)
+	defer closeView()
+	server := httptest.NewServer(&run9ReadViewHandler{fs: view, generation: 1})
+	defer server.Close()
+
+	entries, _ := readRun9ReadViewArchive(t, server.URL+"/out?archive=tar")
+
+	require.Equal(t, []byte("data"), entries["out/a/b/file"].data)
+	seen := map[uint32]bool{}
+	require.Eventually(t, func() bool {
+		for len(requested) > 0 {
+			seen[<-requested] = true
+		}
+		return seen[inode("out/a")] && seen[inode("out/a/b")]
+	}, 10*time.Second, 10*time.Millisecond)
 }

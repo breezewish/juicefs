@@ -21,6 +21,13 @@ type run9ReadFilesystem interface {
 	ReadDirPage(meta.Context, string, int, string) ([]*fs.FileStat, string, syscall.Errno)
 }
 
+// run9DirectoryReadAhead is a filesystem that can start reading a directory
+// before it is listed, so that a walk which lists directories one after
+// another does not wait for each one's storage reads in turn.
+type run9DirectoryReadAhead interface {
+	ReadAheadDirectory(name string, stat *fs.FileStat)
+}
+
 // run9MountedReadFilesystem composes immutable read views without FUSE.
 // Missing mount ancestors are visible even before the first VM start creates
 // their physical placeholders in Root.
@@ -93,6 +100,13 @@ func (m *run9MountedReadFilesystem) metadataBacking(name string, stat *fs.FileSt
 		}
 	}
 	return m.backing(name)
+}
+
+func (m *run9MountedReadFilesystem) ReadAheadDirectory(name string, stat *fs.FileStat) {
+	backing, physical := m.metadataBacking(name, stat)
+	if readAhead, ok := backing.(run9DirectoryReadAhead); ok {
+		readAhead.ReadAheadDirectory(physical, stat)
+	}
 }
 
 func (m *run9MountedReadFilesystem) Readlink(ctx meta.Context, name string) ([]byte, syscall.Errno) {

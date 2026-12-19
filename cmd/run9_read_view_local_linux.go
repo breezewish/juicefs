@@ -206,6 +206,14 @@ func (v *run9LocalReader) openDirect(path string) (*run9DirectFile, syscall.Errn
 	return &run9DirectFile{disk: v.disk, m: m}, 0
 }
 
+// ReadAheadDirectory reads the blocks of the directory stat describes in the
+// background, when the image is read directly.
+func (v *run9LocalReader) ReadAheadDirectory(_ string, stat *fs.FileStat) {
+	if v.disk != nil {
+		v.disk.readAheadDirectory(uint64(stat.Inode()), stat.Size())
+	}
+}
+
 // Directory order in ext4 is not lexical. Keep only one response page while
 // scanning, so a large immutable directory cannot exhaust the reader's memory.
 type readNames []string
