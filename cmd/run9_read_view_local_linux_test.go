@@ -46,6 +46,30 @@ func TestLocalReadViewUsesLinuxNamesAndStablePages(t *testing.T) {
 	require.Equal(t, []byte("yload"), buf)
 }
 
+func TestLocalReadViewResolvesSymlinksInsideRoot(t *testing.T) {
+	parent := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "secret"), []byte("outside"), 0600))
+	dir := filepath.Join(parent, "root")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "secret"), []byte("inside"), 0600))
+	require.NoError(t, os.Symlink(filepath.Join(parent, "secret"), filepath.Join(dir, "absolute")))
+	require.NoError(t, os.Symlink("../secret", filepath.Join(dir, "relative")))
+	view, closeView, err := openRun9LocalReader(dir, "", 0)
+	require.NoError(t, err)
+	defer closeView()
+	ctx := run9ReadViewContext(t.Context())
+	// As in the guest, an absolute target starts at the root.
+	_, errno := view.OpenRead(ctx, "/rootfs/absolute")
+	require.Equal(t, syscall.ENOENT, errno)
+	// As in the guest, ".." at the root stays there.
+	f, errno := view.OpenRead(ctx, "/rootfs/relative")
+	require.Zero(t, errno)
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	require.NoError(t, err)
+	require.Equal(t, []byte("inside"), data)
+}
+
 func TestLocalReadViewGuestStatComesFromExt4(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "private")
