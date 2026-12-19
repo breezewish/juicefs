@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ type run9ArchivedEntry struct {
 	devmajor, devminor int64
 	modTime            time.Time
 	data               []byte
+	unchanged          bool // The manifest holds it, so it has no content.
 }
 
 func TestRun9ReadViewArchiveKeepsTreeFidelity(t *testing.T) {
@@ -134,6 +136,48 @@ func TestRun9ReadViewArchiveNamesFilesAndRoot(t *testing.T) {
 		handler.ServeHTTP(response, httptest.NewRequest(tc.method, tc.target, nil))
 		require.Equal(t, tc.status, response.Code, tc.target)
 	}
+}
+
+func TestRun9ReadViewArchiveLeavesOutWhatManifestHolds(t *testing.T) {
+	jfs := newRun9ReadViewTestFS(t)
+	ctx := meta.NewContext(1, 0, []uint32{0})
+	require.Zero(t, jfs.MkdirAll(ctx, "/rootfs/out/dir", 0o755, 0))
+	writeRun9ReadViewTestFile(t, jfs, ctx, "/rootfs/out/same", "same")
+	writeRun9ReadViewTestFile(t, jfs, ctx, "/rootfs/out/dir/touched", "touched")
+	writeRun9ReadViewTestFile(t, jfs, ctx, "/rootfs/out/grown", "grown")
+	writeRun9ReadViewTestFile(t, jfs, ctx, "/rootfs/out/new", "new")
+	modTime := time.Unix(1_700_000_000, 123_456_789)
+	for _, name := range []string{"/rootfs/out/same", "/rootfs/out/dir/touched", "/rootfs/out/grown"} {
+		file, errno := jfs.Open(ctx, name, 0)
+		require.Zero(t, errno)
+		require.Zero(t, file.Utime2(ctx, -1, -1, modTime.Unix(), int64(modTime.Nanosecond())))
+		require.Zero(t, file.Close(ctx))
+	}
+	server := httptest.NewServer(&run9ReadViewHandler{fs: jfs, generation: 9})
+	defer server.Close()
+
+	entries := postRun9ReadViewArchive(t, server.URL+"/out?archive=tar", ""+
+		`4 1700000000123456789 "out/same"`+"\n"+
+		`7 1700000000123456788 "out/dir/touched"`+"\n"+ // A nanosecond older.
+		`4 1700000000123456789 "out/grown"`+"\n"+ // One byte shorter.
+		`4 1700000000123456789 "out/gone"`+"\n")
+
+	require.Equal(t, []string{"out/", "out/dir/", "out/dir/touched", "out/grown", "out/new", "out/same"}, sortedRun9ArchiveNames(entries))
+	require.Equal(t, run9ArchivedEntry{typeflag: tar.TypeReg, mode: 0o644, modTime: modTime, unchanged: true}, entries["out/same"])
+	require.Equal(t, []byte("touched"), entries["out/dir/touched"].data)
+	require.Equal(t, []byte("grown"), entries["out/grown"].data)
+	require.Equal(t, []byte("new"), entries["out/new"].data)
+
+	for _, manifest := range []string{"4 1700000000123456789 out/same\n", "4 \"out/same\"\n", "-1 0 \"out/same\"\n"} {
+		response, err := http.Post(server.URL+"/out?archive=tar", "text/plain", strings.NewReader(manifest))
+		require.NoError(t, err)
+		require.Equal(t, http.StatusBadRequest, response.StatusCode, manifest)
+		response.Body.Close()
+	}
+	response, err := http.Post(server.URL+"/out", "text/plain", strings.NewReader(""))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusMethodNotAllowed, response.StatusCode)
+	response.Body.Close()
 }
 
 func TestRun9ReadViewArchiveAbortsAfterFirstByte(t *testing.T) {
@@ -283,6 +327,19 @@ func readRun9ReadViewArchive(t *testing.T, target string) (map[string]run9Archiv
 	t.Helper()
 	response, err := http.Get(target)
 	require.NoError(t, err)
+	return decodeRun9ReadViewArchive(t, response)
+}
+
+func postRun9ReadViewArchive(t *testing.T, target string, manifest string) map[string]run9ArchivedEntry {
+	t.Helper()
+	response, err := http.Post(target, "text/plain", strings.NewReader(manifest))
+	require.NoError(t, err)
+	entries, _ := decodeRun9ReadViewArchive(t, response)
+	return entries
+}
+
+func decodeRun9ReadViewArchive(t *testing.T, response *http.Response) (map[string]run9ArchivedEntry, map[string]int) {
+	t.Helper()
 	defer response.Body.Close()
 	require.Equal(t, http.StatusOK, response.StatusCode)
 	require.Equal(t, "application/x-tar", response.Header.Get("Content-Type"))
@@ -301,16 +358,17 @@ func readRun9ReadViewArchive(t *testing.T, target string) (map[string]run9Archiv
 		}
 		order[header.Name] = len(order)
 		entries[header.Name] = run9ArchivedEntry{
-			typeflag: header.Typeflag,
-			mode:     header.Mode,
-			uid:      header.Uid,
-			gid:      header.Gid,
-			size:     header.Size,
-			linkname: header.Linkname,
-			devmajor: header.Devmajor,
-			devminor: header.Devminor,
-			modTime:  header.ModTime,
-			data:     data,
+			typeflag:  header.Typeflag,
+			mode:      header.Mode,
+			uid:       header.Uid,
+			gid:       header.Gid,
+			size:      header.Size,
+			linkname:  header.Linkname,
+			devmajor:  header.Devmajor,
+			devminor:  header.Devminor,
+			modTime:   header.ModTime,
+			data:      data,
+			unchanged: header.PAXRecords[run9ReadViewArchiveUnchanged] == "1",
 		}
 	}
 	// Nothing follows the end-of-archive blocks.

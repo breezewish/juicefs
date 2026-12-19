@@ -67,8 +67,9 @@ type run9ReadViewListResponse struct {
 }
 
 func (h *run9ReadViewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
+	// POST is only an archive with a manifest, checked below.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, HEAD, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -113,12 +114,24 @@ func (h *run9ReadViewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "file archive cannot be combined with glob or directory list", http.StatusBadRequest)
 			return
 		}
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", "GET")
-			http.Error(w, "file archive requires GET", http.StatusMethodNotAllowed)
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			w.Header().Set("Allow", "GET, POST")
+			http.Error(w, "file archive requires GET, or POST with a manifest", http.StatusMethodNotAllowed)
 			return
 		}
-		h.serveArchive(w, r, filesystemRoot, requestPath)
+		var manifest run9ReadViewArchiveManifest
+		if r.Method == http.MethodPost {
+			if manifest, err = readRun9ReadViewArchiveManifest(r.Body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		h.serveArchive(w, r, filesystemRoot, requestPath, manifest)
+		return
+	}
+	if r.Method == http.MethodPost {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "only a file archive accepts POST", http.StatusMethodNotAllowed)
 		return
 	}
 	if globRequested {

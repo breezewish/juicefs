@@ -2,12 +2,15 @@ package cmd
 
 import (
 	"archive/tar"
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -52,7 +55,57 @@ const (
 	// full, a later name of an inode not yet remembered is a full copy.
 	run9ReadViewArchiveLinkBytes      = 8 << 20
 	run9ReadViewArchiveLinkEntryBytes = 128
+	// run9ReadViewArchiveManifestBytes bounds a manifest body, about 300,000
+	// files; the parsed manifest is held for the whole archive.
+	run9ReadViewArchiveManifestBytes = 32 << 20
+	// run9ReadViewArchiveUnchanged is the PAX record that marks a regular file
+	// the manifest already holds: its header has no content.
+	run9ReadViewArchiveUnchanged = "RUN9.unchanged"
 )
+
+// run9ReadViewArchiveManifest is what a receiver already holds, so an archive
+// sends only what differs, as rsync's quick check decides: a regular file
+// whose archive name, size and modification time (to the nanosecond) match an
+// entry is emitted as a header carrying run9ReadViewArchiveUnchanged and no
+// content, and its content is never read. Every other entry is emitted as
+// usual, so the archive still names the whole tree and a receiver can delete
+// what the tree no longer has.
+type run9ReadViewArchiveManifest map[string]run9ReadViewArchiveFileState
+
+type run9ReadViewArchiveFileState struct {
+	size    int64
+	modTime int64 // Unix nanoseconds.
+}
+
+// readRun9ReadViewArchiveManifest reads one line per regular file: its size,
+// its modification time in Unix nanoseconds, and its archive name quoted as Go
+// quotes strings, which keeps any byte of a name, separated by spaces.
+func readRun9ReadViewArchiveManifest(body io.Reader) (run9ReadViewArchiveManifest, error) {
+	limited := &io.LimitedReader{R: body, N: run9ReadViewArchiveManifestBytes + 1}
+	manifest := run9ReadViewArchiveManifest{}
+	lines := bufio.NewScanner(limited)
+	lines.Buffer(make([]byte, 64<<10), run9ReadViewArchiveManifestBytes)
+	for lines.Scan() {
+		fields := strings.SplitN(lines.Text(), " ", 3)
+		if len(fields) != 3 {
+			return nil, fmt.Errorf("manifest line %d is not SIZE MTIME_NS QUOTED_NAME", len(manifest)+1)
+		}
+		size, sizeErr := strconv.ParseInt(fields[0], 10, 64)
+		modTime, timeErr := strconv.ParseInt(fields[1], 10, 64)
+		name, nameErr := strconv.Unquote(fields[2])
+		if err := errors.Join(sizeErr, timeErr, nameErr); err != nil || size < 0 {
+			return nil, fmt.Errorf("manifest line %d is not SIZE MTIME_NS QUOTED_NAME", len(manifest)+1)
+		}
+		manifest[name] = run9ReadViewArchiveFileState{size: size, modTime: modTime}
+	}
+	if limited.N == 0 {
+		return nil, fmt.Errorf("manifest is larger than %d bytes", run9ReadViewArchiveManifestBytes)
+	}
+	if err := lines.Err(); err != nil {
+		return nil, fmt.Errorf("read the manifest: %w", err)
+	}
+	return manifest, nil
+}
 
 // All archives of this reader process share one budget, so concurrent archives
 // cannot multiply the per-archive bound: 128 MiB of read-ahead and 128 reads.
@@ -104,6 +157,7 @@ type run9ReadViewArchiveLink struct {
 type run9ReadViewArchiveWalker struct {
 	handler   *run9ReadViewHandler
 	archive   *run9ReadViewArchive
+	manifest  run9ReadViewArchiveManifest
 	links     map[run9ReadViewArchiveInode]*run9ReadViewArchiveLink
 	linkBytes int
 }
@@ -120,11 +174,12 @@ func run9ReadViewArchiveRequested(query url.Values) (bool, error) {
 	return true, nil
 }
 
-// serveArchive streams requestPath, with its symlinks followed, as tar.
+// serveArchive streams requestPath, with its symlinks followed, as tar,
+// leaving out the content of the files manifest already holds.
 // Errors before the first byte keep their HTTP status. After it, the response
 // is aborted, never ended cleanly, so a client cannot mistake a short archive
 // for a complete one; the end-of-archive blocks are written only on success.
-func (h *run9ReadViewHandler) serveArchive(w http.ResponseWriter, r *http.Request, filesystemRoot string, requestPath string) {
+func (h *run9ReadViewHandler) serveArchive(w http.ResponseWriter, r *http.Request, filesystemRoot string, requestPath string, manifest run9ReadViewArchiveManifest) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	archive := &run9ReadViewArchive{
@@ -139,7 +194,7 @@ func (h *run9ReadViewHandler) serveArchive(w http.ResponseWriter, r *http.Reques
 		writeRun9ReadViewError(w, errno)
 		return
 	}
-	walker := &run9ReadViewArchiveWalker{handler: h, archive: archive, links: make(map[run9ReadViewArchiveInode]*run9ReadViewArchiveLink)}
+	walker := &run9ReadViewArchiveWalker{handler: h, archive: archive, manifest: manifest, links: make(map[run9ReadViewArchiveInode]*run9ReadViewArchiveLink)}
 	name := path.Base(requestPath)
 	if requestPath == "/" {
 		name = "."
@@ -436,6 +491,10 @@ func (walker *run9ReadViewArchiveWalker) addFile(fsPath string, header *tar.Head
 			walker.links[inode] = &run9ReadViewArchiveLink{name: header.Name, remaining: nlink - 1}
 			walker.linkBytes += cost
 		}
+	}
+	if state, found := walker.manifest[header.Name]; found && state == (run9ReadViewArchiveFileState{header.Size, header.ModTime.UnixNano()}) {
+		header.Size, header.PAXRecords = 0, map[string]string{run9ReadViewArchiveUnchanged: "1"}
+		return walker.archive.addHeader(header)
 	}
 	return walker.archive.addFile(header, walker.handler.fs, fsPath)
 }
