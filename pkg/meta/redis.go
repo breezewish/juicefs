@@ -3705,7 +3705,7 @@ func (m *redisMeta) cleanupLeakedInodes(delete bool) {
 	cutoff := time.Now().Add(time.Hour * -1)
 	prefix := len(m.prefix)
 
-	_ = m.scan(ctx, "d[0-9]*", func(keys []string) error {
+	err := m.scan(ctx, "d[0-9]*", func(keys []string) error {
 		for _, key := range keys {
 			ino, _ := strconv.Atoi(key[prefix+1:])
 			var entries []*Entry
@@ -3720,6 +3720,11 @@ func (m *redisMeta) cleanupLeakedInodes(delete bool) {
 		}
 		return nil
 	})
+	// An incomplete scan would make every inode it missed look dangling.
+	if err != nil {
+		logger.Errorf("Skip cleaning leaked inodes, scan directories: %s", err)
+		return
+	}
 	_ = m.scan(ctx, "i*", func(keys []string) error {
 		values, err := m.rdb.MGet(ctx, keys...).Result()
 		if err != nil {
