@@ -85,6 +85,7 @@ type cacheStore struct {
 	scanInterval  time.Duration
 	cacheExpire   time.Duration
 	pending       chan pendingFile
+	withoutDrops  bool // wait for room in pending instead of dropping a block
 	pages         map[string]*Page
 	m             *cacheManagerMetrics
 
@@ -134,6 +135,7 @@ func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64
 		cacheExpire:         config.CacheExpire,
 		keys:                keyIndex,
 		pending:             make(chan pendingFile, pendingPages),
+		withoutDrops:        config.CacheWithoutDrops,
 		pages:               make(map[string]*Page),
 		uploader:            uploader,
 		opTs:                make(map[time.Duration]func() error),
@@ -458,7 +460,7 @@ func (cache *cacheStore) cache(key string, p *Page, force, dropCache bool) {
 	select {
 	case cache.pending <- pendingFile{key, p, dropCache}:
 	default:
-		if force {
+		if force || cache.withoutDrops {
 			cache.Unlock()
 			cache.pending <- pendingFile{key, p, dropCache}
 			cache.Lock()

@@ -653,6 +653,9 @@ func mount(c *cli.Context) error {
 	}
 
 	chunkConf := getChunkConf(c, format)
+	// A tracing mount records its reads: its cache is the recording, so a slow
+	// cache disk must slow the reads down rather than leave blocks out.
+	chunkConf.CacheWithoutDrops = c.Bool("trace-reads")
 	vfsConf := getVfsConf(c, metaConf, format, chunkConf)
 	setFuseOption(c, format, vfsConf)
 	if stage == 0 || stage == 3 {

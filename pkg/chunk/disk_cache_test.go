@@ -696,3 +696,32 @@ func TestCooldownAtimeOnWriteFixedOnLoad(t *testing.T) {
 	require.GreaterOrEqual(t, atimeAfterLoad, loadStart)
 	require.LessOrEqual(t, atimeAfterLoad, loadEnd)
 }
+
+// A recording mount's cache is its output: a full queue must slow the caller
+// down instead of dropping the block.
+func TestCacheWithoutDropsWaitsForAFullQueue(t *testing.T) {
+	metrics := newCacheManagerMetrics(nil)
+	pending := make(chan pendingFile, 1)
+	cache := &cacheStore{m: metrics, dir: t.TempDir(), pending: pending, pages: make(map[string]*Page), withoutDrops: true}
+	cache.keys, _ = NewKeyIndex(&Config{CacheEviction: EvictionNone})
+	cache.capacity = 1 << 20
+	cache.state = newDCState(dcNormal, cache)
+	block := func() *Page { return NewPage(make([]byte, 5)) }
+
+	cache.cache(FormatObjectBlockKey(1, 0, 5, false), block(), false, false)
+	second := make(chan struct{})
+	go func() {
+		cache.cache(FormatObjectBlockKey(2, 0, 5, false), block(), false, false)
+		close(second)
+	}()
+	select {
+	case <-second:
+		t.Fatal("the second block did not wait for the queue")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	require.Equal(t, FormatObjectBlockKey(1, 0, 5, false), (<-pending).key)
+	<-second
+	require.Equal(t, FormatObjectBlockKey(2, 0, 5, false), (<-pending).key)
+	require.Zero(t, toFloat64(metrics.cacheDrops))
+}

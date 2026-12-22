@@ -650,10 +650,13 @@ type Config struct {
 	GetTimeout             time.Duration
 	PutTimeout             time.Duration
 	CacheFullBlock         bool
-	CacheLargeWrite        bool
-	BufferSize             uint64
-	Readahead              int
-	Prefetch               int
+	// CacheWithoutDrops makes a block wait for a full disk cache queue instead
+	// of skipping the cache. Reads then slow down to the cache disk's speed.
+	CacheWithoutDrops bool
+	CacheLargeWrite   bool
+	BufferSize        uint64
+	Readahead         int
+	Prefetch          int
 }
 
 func (c *Config) SelfCheck(uuid string) {
