@@ -1780,8 +1780,9 @@ func testCompaction(t *testing.T, m Meta, trash bool) {
 	if st := m.Read(ctx, inode, 0, &slices); st != 0 {
 		t.Fatalf("read 0: %s", st)
 	}
-	if len(slices) != 1 || slices[0].Len != 1 {
-		t.Fatalf("inode %d should be compacted, but have %d slices, size %d", inode, len(slices), slices[0].Len)
+	// Redis deletes the chunk instead, as it cannot find it again to delete it with the file.
+	if len(slices) > 1 || len(slices) == 1 && slices[0].Len != 1 {
+		t.Fatalf("inode %d should be compacted, but have slices %+v", inode, slices)
 	}
 
 	if st := m.Truncate(ctx, inode, 0, 64<<10, attr, false); st != 0 {

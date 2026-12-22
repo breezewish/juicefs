@@ -1171,8 +1171,10 @@ func (m *redisMeta) txn(ctx Context, txf func(tx *redis.Tx) error, keys ...strin
 }
 
 func (m *redisMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint64, delta *dirStat, attr *Attr, skipPermCheck bool) syscall.Errno {
-	return errno(m.txn(ctx, func(tx *redis.Tx) error {
+	var released releasedSlices
+	err := m.txn(ctx, func(tx *redis.Tx) error {
 		*delta = dirStat{}
+		released = releasedSlices{}
 		var t Attr
 		a, err := tx.Get(ctx, m.inodeKey(inode)).Bytes()
 		if err != nil {
@@ -1196,7 +1198,8 @@ func (m *redisMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint6
 		if err := m.checkQuota(ctx, delta.space, 0, t.Uid, t.Gid, m.getParents(ctx, tx, inode, t.Parent)...); err != 0 {
 			return err
 		}
-		var zeroChunks []uint32
+		shrink := length < t.Length
+		var middleChunks []uint32 // strictly between the chunks holding left and right
 		var left, right = t.Length, length
 		if left > right {
 			right, left = left, right
@@ -1217,7 +1220,7 @@ func (m *redisMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint6
 						continue
 					}
 					if uint64(indx) > left/ChunkSize && uint64(indx) < right/ChunkSize {
-						zeroChunks = append(zeroChunks, uint32(indx))
+						middleChunks = append(middleChunks, uint32(indx))
 					}
 				}
 				if cursor <= 0 {
@@ -1226,7 +1229,43 @@ func (m *redisMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint6
 			}
 		} else {
 			for i := left/ChunkSize + 1; i < right/ChunkSize; i++ {
-				zeroChunks = append(zeroChunks, uint32(i))
+				middleChunks = append(middleChunks, uint32(i))
+			}
+		}
+		// Unlink deletes only the chunks below the file length, because Redis
+		// cannot list the chunks of an inode. So a shrink deletes every chunk it
+		// leaves wholly past the new length; otherwise truncating a file to 0
+		// and then unlinking it would leak all its chunks and their objects.
+		var dropKeys []string
+		var dropVals [][]string
+		if shrink {
+			if left%ChunkSize == 0 {
+				dropKeys = append(dropKeys, m.chunkKey(inode, uint32(left/ChunkSize)))
+			}
+			for _, indx := range middleChunks {
+				dropKeys = append(dropKeys, m.chunkKey(inode, indx))
+			}
+			if right/ChunkSize > left/ChunkSize && right%ChunkSize > 0 {
+				dropKeys = append(dropKeys, m.chunkKey(inode, uint32(right/ChunkSize)))
+			}
+		}
+		if len(dropKeys) > 0 {
+			// Compaction changes chunk lists without touching the inode key.
+			// Watch them so that the references released are the ones deleted.
+			if err := tx.Watch(ctx, dropKeys...).Err(); err != nil {
+				return err
+			}
+			cmds, err := tx.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+				for _, key := range dropKeys {
+					pipe.LRange(ctx, key, 0, -1)
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			for _, cmd := range cmds {
+				dropVals = append(dropVals, cmd.(*redis.StringSliceCmd).Val())
 			}
 		}
 		t.Length = length
@@ -1237,18 +1276,29 @@ func (m *redisMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint6
 		t.Ctimensec = uint32(now.Nanosecond())
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			pipe.Set(ctx, m.inodeKey(inode), m.marshal(&t), 0)
-			// zero out from left to right
+			// zero out from left to right, or to the end of left's chunk
 			var l = uint32(right - left)
 			if right > (left/ChunkSize+1)*ChunkSize {
 				l = ChunkSize - uint32(left%ChunkSize)
 			}
-			pipe.RPush(ctx, m.chunkKey(inode, uint32(left/ChunkSize)), marshalSlice(uint32(left%ChunkSize), 0, 0, 0, l))
-			buf := marshalSlice(0, 0, 0, 0, ChunkSize)
-			for _, indx := range zeroChunks {
-				pipe.RPushX(ctx, m.chunkKey(inode, indx), buf)
-			}
-			if right > (left/ChunkSize+1)*ChunkSize && right%ChunkSize > 0 {
-				pipe.RPush(ctx, m.chunkKey(inode, uint32(right/ChunkSize)), marshalSlice(0, 0, 0, 0, uint32(right%ChunkSize)))
+			if shrink {
+				// The chunk holding the new EOF keeps its slices under a zero
+				// slice, so that extending the file again reads zeros there.
+				if left%ChunkSize != 0 {
+					pipe.RPush(ctx, m.chunkKey(inode, uint32(left/ChunkSize)), marshalSlice(uint32(left%ChunkSize), 0, 0, 0, l))
+				}
+				for i, key := range dropKeys {
+					released.deleteChunk(ctx, m, pipe, key, dropVals[i])
+				}
+			} else {
+				pipe.RPush(ctx, m.chunkKey(inode, uint32(left/ChunkSize)), marshalSlice(uint32(left%ChunkSize), 0, 0, 0, l))
+				buf := marshalSlice(0, 0, 0, 0, ChunkSize)
+				for _, indx := range middleChunks {
+					pipe.RPushX(ctx, m.chunkKey(inode, indx), buf)
+				}
+				if right > (left/ChunkSize+1)*ChunkSize && right%ChunkSize > 0 {
+					pipe.RPush(ctx, m.chunkKey(inode, uint32(right/ChunkSize)), marshalSlice(0, 0, 0, 0, uint32(right%ChunkSize)))
+				}
 			}
 			pipe.IncrBy(ctx, m.usedSpaceKey(), delta.space)
 			return nil
@@ -1257,7 +1307,11 @@ func (m *redisMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint6
 			*attr = t
 		}
 		return err
-	}, m.inodeKey(inode)))
+	}, m.inodeKey(inode))
+	if err == nil {
+		released.deleteUnreferenced(m)
+	}
+	return errno(err)
 }
 
 func (m *redisMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, size uint64, delta *dirStat, attr *Attr) syscall.Errno {
@@ -3382,30 +3436,54 @@ func (m *redisMeta) toDelete(inode Ino, length uint64) string {
 	return inode.String() + ":" + strconv.Itoa(int(length))
 }
 
+// releasedSlices collects the slice references that a transaction drops with
+// the chunks it deletes. Their objects are deleted only after it commits.
+type releasedSlices struct {
+	slices []*slice
+	refs   []*redis.IntCmd
+}
+
+// deleteChunk queues, in the transaction of pipe, deleting the chunk list vals
+// read from key and dropping the references its slices hold.
+func (r *releasedSlices) deleteChunk(ctx Context, m *redisMeta, pipe redis.Pipeliner, key string, vals []string) {
+	if len(vals) == 0 {
+		return
+	}
+	slices := readSlices(vals)
+	if slices == nil {
+		logger.Errorf("Corrupt value for chunk %s, use `gc` to clean up leaked slices", key)
+	}
+	pipe.Del(ctx, key)
+	for _, s := range slices {
+		if s.id > 0 {
+			r.slices = append(r.slices, s)
+			r.refs = append(r.refs, pipe.HIncrBy(ctx, m.sliceRefs(), m.sliceKey(s.id, s.size), -1))
+		}
+	}
+}
+
+// deleteUnreferenced deletes the slices that lost their last reference; call
+// it only after the transaction committed.
+func (r *releasedSlices) deleteUnreferenced(m *redisMeta) {
+	for i, s := range r.slices {
+		if r.refs[i].Val() < 0 {
+			m.deleteSlice(s.id, s.size)
+		}
+	}
+}
+
 func (m *redisMeta) deleteChunk(inode Ino, indx uint32) error {
 	var ctx = Background()
 	key := m.chunkKey(inode, indx)
-	var todel []*slice
-	var rs []*redis.IntCmd
+	var released releasedSlices
 	err := m.txn(ctx, func(tx *redis.Tx) error {
-		todel = todel[:0]
-		rs = rs[:0]
+		released = releasedSlices{}
 		vals, err := tx.LRange(ctx, key, 0, -1).Result()
 		if err != nil || len(vals) == 0 {
 			return err
 		}
-		slices := readSlices(vals)
-		if slices == nil {
-			logger.Errorf("Corrupt value for inode %d chunk index %d, use `gc` to clean up leaked slices", inode, indx)
-		}
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-			pipe.Del(ctx, key)
-			for _, s := range slices {
-				if s.id > 0 {
-					todel = append(todel, s)
-					rs = append(rs, pipe.HIncrBy(ctx, m.sliceRefs(), m.sliceKey(s.id, s.size), -1))
-				}
-			}
+			released.deleteChunk(ctx, m, pipe, key, vals)
 			return nil
 		})
 		return err
@@ -3413,11 +3491,7 @@ func (m *redisMeta) deleteChunk(inode Ino, indx uint32) error {
 	if err != nil {
 		return fmt.Errorf("delete slice from chunk %s fail: %s, retry later", key, err)
 	}
-	for i, s := range todel {
-		if rs[i].Val() < 0 {
-			m.deleteSlice(s.id, s.size)
-		}
-	}
+	released.deleteUnreferenced(m)
 	return nil
 }
 
