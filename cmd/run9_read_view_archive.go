@@ -156,6 +156,7 @@ type run9ReadViewArchiveLink struct {
 
 type run9ReadViewArchiveWalker struct {
 	handler   *run9ReadViewHandler
+	denied    map[string]bool // Left out of the archive.
 	archive   *run9ReadViewArchive
 	manifest  run9ReadViewArchiveManifest
 	links     map[run9ReadViewArchiveInode]*run9ReadViewArchiveLink
@@ -179,7 +180,7 @@ func run9ReadViewArchiveRequested(query url.Values) (bool, error) {
 // Errors before the first byte keep their HTTP status. After it, the response
 // is aborted, never ended cleanly, so a client cannot mistake a short archive
 // for a complete one; the end-of-archive blocks are written only on success.
-func (h *run9ReadViewHandler) serveArchive(w http.ResponseWriter, r *http.Request, filesystemRoot string, requestPath string, manifest run9ReadViewArchiveManifest) {
+func (h *run9ReadViewHandler) serveArchive(w http.ResponseWriter, r *http.Request, filesystemRoot string, requestPath string, denied map[string]bool, manifest run9ReadViewArchiveManifest) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	archive := &run9ReadViewArchive{
@@ -189,12 +190,12 @@ func (h *run9ReadViewHandler) serveArchive(w http.ResponseWriter, r *http.Reques
 		request: newRun9ReadViewArchiveBudget(run9ReadViewArchiveRequestBytes, run9ReadViewArchiveRequestReads),
 		process: run9ReadViewArchiveProcessBudget,
 	}
-	fsPath, stat, errno := resolveRun9ReadViewPath(h.fs, archive.metaCtx, filesystemRoot, requestPath)
+	fsPath, stat, errno := resolveRun9ReadViewPath(h.fs, archive.metaCtx, filesystemRoot, requestPath, denied)
 	if errno != 0 {
 		writeRun9ReadViewError(w, errno)
 		return
 	}
-	walker := &run9ReadViewArchiveWalker{handler: h, archive: archive, manifest: manifest, links: make(map[run9ReadViewArchiveInode]*run9ReadViewArchiveLink)}
+	walker := &run9ReadViewArchiveWalker{handler: h, denied: denied, archive: archive, manifest: manifest, links: make(map[run9ReadViewArchiveInode]*run9ReadViewArchiveLink)}
 	name := path.Base(requestPath)
 	if requestPath == "/" {
 		name = "."
@@ -471,7 +472,11 @@ func (walker *run9ReadViewArchiveWalker) walkDirectory(fsDirectory string, prefi
 			}
 		}
 		for _, entry := range entries {
-			if err := walker.visit(path.Join(fsDirectory, entry.Name()), prefix+entry.Name(), entry); err != nil {
+			fsPath := path.Join(fsDirectory, entry.Name())
+			if walker.denied[fsPath] {
+				continue
+			}
+			if err := walker.visit(fsPath, prefix+entry.Name(), entry); err != nil {
 				return err
 			}
 		}

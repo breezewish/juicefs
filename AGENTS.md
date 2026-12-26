@@ -123,6 +123,7 @@ Related files:
 ### Immutable Read View Server
 
 - The hidden `serve-read-view` command holds one immutable Badger generation and its object storage client open, and serves GET, HEAD, Range, conditional requests, bounded directory listings, and bounded doublestar globs over regular files through a mode-0600 Unix socket. Requests may select a filesystem root; absolute and relative symlinks remain confined to that root. Glob traversal stays inside the reader so remote callers need only one request. A Glob may apply root and nested `.gitignore` files before matching and limiting, with semantics and resource bounds kept identical to run9's online reader.
+- A request may name paths below its filesystem root that it may see but not read (`X-Run9-File-Deny`), as in run9's online reader. Reading one, or anything below it, by whatever link, is `403`; an archive leaves it out and a glob does not enter it. The answer repeats the header, so a caller can tell this reader from one that does not know it. Covered by `cmd/run9_read_view_deny_test.go`.
 - On Linux the same reader can open a caller-owned local projection of an immutable ext4 Snap. The caller mounts it inside an isolated appliance. Mixed local and JuiceFS sources use the same HTTP, symlink, Range, listing and glob rules. Directory pages retain only the requested number of names while sorting.
 - Online capture accepts a bounded 1 MiB command frame for a batch of independent descendants. This includes 64 forks of a Root and a Volume without truncating their paths.
 
@@ -136,6 +137,8 @@ Related files:
 - `cmd/run9_read_view.go`
 - `cmd/run9_read_view_glob.go`
 - `cmd/run9_read_view_glob_gitignore.go`
+- `cmd/run9_read_view_deny.go`
+- `cmd/run9_read_view_deny_test.go`
 - `cmd/run9_read_view_test.go`
 - `pkg/meta/run9_readdir_page.go`
 - `pkg/fs/run9_readdir_page.go`

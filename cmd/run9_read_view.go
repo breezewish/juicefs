@@ -67,6 +67,7 @@ type run9ReadViewListResponse struct {
 }
 
 func (h *run9ReadViewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header()[run9ReadViewDenyHeader] = r.Header[run9ReadViewDenyHeader]
 	// POST is only an archive with a manifest, checked below.
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
 		w.Header().Set("Allow", "GET, HEAD, POST")
@@ -88,13 +89,18 @@ func (h *run9ReadViewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	ctx := run9ReadViewContext(r.Context())
-	filesystemRoot, rootStat, errno := resolveRun9ReadViewPath(h.fs, ctx, run9ReadViewRoot, root)
+	filesystemRoot, rootStat, errno := resolveRun9ReadViewPath(h.fs, ctx, run9ReadViewRoot, root, nil)
 	if errno != 0 {
 		writeRun9ReadViewError(w, errno)
 		return
 	}
 	if !rootStat.IsDir() {
 		http.Error(w, "file root is not a directory", http.StatusConflict)
+		return
+	}
+	denied, err := parseRun9ReadViewDeny(r.Header.Get(run9ReadViewDenyHeader), filesystemRoot)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	query := r.URL.Query()
@@ -126,7 +132,7 @@ func (h *run9ReadViewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 		}
-		h.serveArchive(w, r, filesystemRoot, requestPath, manifest)
+		h.serveArchive(w, r, filesystemRoot, requestPath, denied, manifest)
 		return
 	}
 	if r.Method == http.MethodPost {
@@ -135,19 +141,19 @@ func (h *run9ReadViewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if globRequested {
-		h.serveGlob(w, r, filesystemRoot, root, requestPath)
+		h.serveGlob(w, r, filesystemRoot, root, requestPath, denied)
 		return
 	}
 	if listRequested {
-		h.serveList(w, r, filesystemRoot, root, requestPath)
+		h.serveList(w, r, filesystemRoot, root, requestPath, denied)
 		return
 	}
-	h.serveFile(w, r, filesystemRoot, requestPath)
+	h.serveFile(w, r, filesystemRoot, requestPath, denied)
 }
 
-func (h *run9ReadViewHandler) serveFile(w http.ResponseWriter, r *http.Request, filesystemRoot string, requestPath string) {
+func (h *run9ReadViewHandler) serveFile(w http.ResponseWriter, r *http.Request, filesystemRoot string, requestPath string, denied map[string]bool) {
 	ctx := run9ReadViewContext(r.Context())
-	fsPath, stat, errno := resolveRun9ReadViewPath(h.fs, ctx, filesystemRoot, requestPath)
+	fsPath, stat, errno := resolveRun9ReadViewPath(h.fs, ctx, filesystemRoot, requestPath, denied)
 	if errno != 0 {
 		writeRun9ReadViewError(w, errno)
 		return
@@ -187,7 +193,7 @@ func (h *run9ReadViewHandler) serveFile(w http.ResponseWriter, r *http.Request, 
 	http.ServeContent(w, r, path.Base(requestPath), stat.ModTime(), reader)
 }
 
-func (h *run9ReadViewHandler) serveList(w http.ResponseWriter, r *http.Request, filesystemRoot string, root string, requestPath string) {
+func (h *run9ReadViewHandler) serveList(w http.ResponseWriter, r *http.Request, filesystemRoot string, root string, requestPath string, denied map[string]bool) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		http.Error(w, "directory listing requires GET", http.StatusMethodNotAllowed)
@@ -208,7 +214,7 @@ func (h *run9ReadViewHandler) serveList(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	ctx := run9ReadViewContext(r.Context())
-	fsPath, _, errno := resolveRun9ReadViewPath(h.fs, ctx, filesystemRoot, requestPath)
+	fsPath, _, errno := resolveRun9ReadViewPath(h.fs, ctx, filesystemRoot, requestPath, denied)
 	if errno != 0 {
 		writeRun9ReadViewError(w, errno)
 		return
@@ -246,7 +252,8 @@ func (h *run9ReadViewHandler) serveList(w http.ResponseWriter, r *http.Request, 
 // resolveRun9ReadViewPath follows symlinks as if filesystemRoot were "/".
 // FileSystem's normal absolute-symlink handling is mountpoint-oriented; using
 // it directly here would let an absolute target escape the selected file root.
-func resolveRun9ReadViewPath(jfs run9ReadFilesystem, ctx meta.Context, filesystemRoot string, requestPath string) (string, *fs.FileStat, syscall.Errno) {
+// It refuses to look up a place in denied, and so to pass through it.
+func resolveRun9ReadViewPath(jfs run9ReadFilesystem, ctx meta.Context, filesystemRoot string, requestPath string, denied map[string]bool) (string, *fs.FileStat, syscall.Errno) {
 	pending := splitRun9ReadViewPath(requestPath)
 	resolved := make([]string, 0, len(pending))
 	if len(pending) == 0 {
@@ -268,6 +275,9 @@ func resolveRun9ReadViewPath(jfs run9ReadFilesystem, ctx meta.Context, filesyste
 			continue
 		}
 		candidate := path.Join(filesystemRoot, strings.Join(resolved, "/"), name)
+		if denied[candidate] {
+			return "", nil, syscall.EACCES
+		}
 		stat, errno := jfs.Lstat(ctx, candidate)
 		if errno != 0 {
 			return "", nil, errno

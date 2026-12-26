@@ -40,6 +40,7 @@ type run9ReadViewGlobRequest struct {
 	excludedDirectories   []string
 	excludedDirectorySet  map[string]struct{}
 	respectGitIgnore      bool
+	deny                  string // The request's header, for the cached scan's identity.
 }
 
 type run9ReadViewGlobMatch struct {
@@ -61,6 +62,7 @@ type run9ReadViewGlobScan struct {
 	maximumDepth        int
 	depthLimitTruncates bool
 	excluded            map[string]struct{}
+	denied              map[string]bool // Directories not to enter, by their place in the filesystem.
 	paths               []string
 	pathBytes           int
 	visited             int
@@ -93,7 +95,7 @@ func (files *run9ReadViewGlobHeap) Pop() any {
 	return last
 }
 
-func (h *run9ReadViewHandler) serveGlob(w http.ResponseWriter, r *http.Request, filesystemRoot string, root string, requestPath string) {
+func (h *run9ReadViewHandler) serveGlob(w http.ResponseWriter, r *http.Request, filesystemRoot string, root string, requestPath string, denied map[string]bool) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		http.Error(w, "file glob requires GET", http.StatusMethodNotAllowed)
@@ -105,7 +107,7 @@ func (h *run9ReadViewHandler) serveGlob(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	ctx := run9ReadViewContext(r.Context())
-	fsPath, stat, errno := resolveRun9ReadViewPath(h.fs, ctx, filesystemRoot, requestPath)
+	fsPath, stat, errno := resolveRun9ReadViewPath(h.fs, ctx, filesystemRoot, requestPath, denied)
 	if errno != 0 {
 		writeRun9ReadViewError(w, errno)
 		return
@@ -114,7 +116,8 @@ func (h *run9ReadViewHandler) serveGlob(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "path is not a directory", http.StatusConflict)
 		return
 	}
-	paths, incomplete, err := h.globPaths(ctx, fsPath, root, requestPath, globRequest)
+	globRequest.deny = r.Header.Get(run9ReadViewDenyHeader)
+	paths, incomplete, err := h.globPaths(ctx, fsPath, root, requestPath, globRequest, denied)
 	if err != nil {
 		writeRun9ReadViewError(w, err)
 		return
@@ -263,8 +266,8 @@ func run9ReadViewGlobDepthLimit(scanBase string, remainingPattern string) (maxim
 	return patternDepth, false, false
 }
 
-func (h *run9ReadViewHandler) globPaths(ctx meta.Context, fsPath string, root string, requestPath string, request run9ReadViewGlobRequest) ([]string, bool, error) {
-	key := root + "\x00" + requestPath + "\x00" + request.scanBase + "\x00" + strconv.Itoa(request.maximumDepth) + "\x00" + strconv.FormatBool(request.depthLimitTruncates) + "\x00" + strconv.FormatBool(request.respectGitIgnore) + "\x00" + strings.Join(request.excludedDirectories, "\x00")
+func (h *run9ReadViewHandler) globPaths(ctx meta.Context, fsPath string, root string, requestPath string, request run9ReadViewGlobRequest, denied map[string]bool) ([]string, bool, error) {
+	key := root + "\x00" + requestPath + "\x00" + request.scanBase + "\x00" + strconv.Itoa(request.maximumDepth) + "\x00" + strconv.FormatBool(request.depthLimitTruncates) + "\x00" + strconv.FormatBool(request.respectGitIgnore) + "\x00" + strings.Join(request.excludedDirectories, "\x00") + "\x00" + request.deny
 	var ownedFlight chan struct{}
 	for {
 		h.globMu.Lock()
@@ -299,6 +302,7 @@ func (h *run9ReadViewHandler) globPaths(ctx meta.Context, fsPath string, root st
 		maximumDepth:        request.maximumDepth,
 		depthLimitTruncates: request.depthLimitTruncates,
 		excluded:            request.excludedDirectorySet,
+		denied:              denied,
 		paths:               make([]string, 0, 1024),
 	}
 	if request.baseExceedsDepthLimit {
@@ -313,7 +317,7 @@ func (h *run9ReadViewHandler) globPaths(ctx meta.Context, fsPath string, root st
 			}
 			ignoreRules = loadedRules
 		}
-		scanPath, ignoreRules, found, err := openRun9ReadViewGlobBase(h.fs, ctx, fsPath, request.scanBase, request.excludedDirectorySet, ignoreRules)
+		scanPath, ignoreRules, found, err := openRun9ReadViewGlobBase(h.fs, ctx, fsPath, request.scanBase, request.excludedDirectorySet, denied, ignoreRules)
 		if err != nil {
 			return nil, false, err
 		}
@@ -329,7 +333,7 @@ func (h *run9ReadViewHandler) globPaths(ctx meta.Context, fsPath string, root st
 	return scan.paths, scan.incomplete, nil
 }
 
-func openRun9ReadViewGlobBase(jfs run9ReadFilesystem, ctx meta.Context, directory string, scanBase string, excluded map[string]struct{}, ignoreRules *run9ReadViewGlobIgnoreRules) (string, *run9ReadViewGlobIgnoreRules, bool, error) {
+func openRun9ReadViewGlobBase(jfs run9ReadFilesystem, ctx meta.Context, directory string, scanBase string, excluded map[string]struct{}, denied map[string]bool, ignoreRules *run9ReadViewGlobIgnoreRules) (string, *run9ReadViewGlobIgnoreRules, bool, error) {
 	current := directory
 	if scanBase == "" {
 		return current, ignoreRules, true, nil
@@ -351,6 +355,9 @@ func openRun9ReadViewGlobBase(jfs run9ReadFilesystem, ctx meta.Context, director
 			return "", nil, false, nil
 		}
 		current = path.Join(current, component)
+		if denied[current] {
+			return "", nil, false, nil
+		}
 		stat, errno := jfs.Lstat(ctx, current)
 		if errno == syscall.ENOENT || errno == syscall.ENOTDIR {
 			return "", nil, false, nil
@@ -408,7 +415,8 @@ func collectRun9ReadViewGlobPaths(jfs run9ReadFilesystem, ctx meta.Context, fsDi
 				}
 				scan.paths = append(scan.paths, relativePath)
 			case entry.IsDir():
-				if _, skip := scan.excluded[entry.Name()]; skip {
+				childPath := path.Join(fsDirectory, entry.Name())
+				if _, skip := scan.excluded[entry.Name()]; skip || scan.denied[childPath] {
 					continue
 				}
 				ignored, err := ignoreRules.ignores(relativePath, true)
@@ -424,7 +432,6 @@ func collectRun9ReadViewGlobPaths(jfs run9ReadFilesystem, ctx meta.Context, fsDi
 					}
 					continue
 				}
-				childPath := path.Join(fsDirectory, entry.Name())
 				childRules, err := loadRun9ReadViewGlobIgnore(jfs, ctx, childPath, relativePath, ignoreRules)
 				if err != nil {
 					return err
